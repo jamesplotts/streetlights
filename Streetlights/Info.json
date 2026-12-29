@@ -1,0 +1,12 @@
+{
+  "identifier": "jamesplotts/streetlights",
+  "version": "__VERSION__",
+  "name": "Streetlights",
+  "author": "jamesplotts",
+  "url": "https://github.com/jamesplotts/streetlights",
+  "description": "Adds period-authentic 1940s-50s gooseneck streetlights at every street corner and above every railroad grade crossing, switching on at dusk and off at dawn.",
+  "assemblies": ["Streetlights.dll"],
+  "dependencies": {
+    "required": ["rr/game >=0.6.0"]
+  }
+}
