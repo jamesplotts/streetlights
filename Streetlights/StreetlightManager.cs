@@ -8,17 +8,26 @@ using UnityEngine;
 namespace Streetlights
 {
     // Spawns and manages all streetlight poles across the map, switches them on at dusk and
-    // off at dawn via ClockDriver.ScheduleByLightLevel, and pools real Unity Spot lights on
-    // the nearest poles to the camera so the ground pools are bright with zero URP flicker.
+    // off at dawn via ClockDriver.ScheduleByLightLevel with per-pole random stagger (0..3 in-game
+    // minutes), and pools real Unity Spot lights on the nearest lit poles to the camera.
     internal sealed class StreetlightManager : MonoBehaviour
     {
         private sealed class PoleInstance
         {
             public GameObject Go;
+            public MeshRenderer Renderer;
             public Vector3 GamePos;        // pole base in game coordinates
             public Vector3 SpotGamePos;    // spotlight origin in game coordinates (under the exposed globe)
             public Quaternion SpotRot;     // downward aim slightly forward into the corner/crossing
             public LampKind Kind;
+
+            // Independent per-pole dusk/dawn switching state
+            public bool IsOn;
+            public bool HasPending;
+            public bool PendingState;
+            public double SwitchAtGameSec;
+            public float Level;            // 0..1 smooth filament warm-up/cool-down
+            public float AppliedLevel = -1f;
         }
 
         // Local spotlight origin & aim inside streetlight-pole.obj (Unity coords: +Y up, +Z forward)
@@ -28,17 +37,20 @@ namespace Streetlights
         private static readonly Quaternion SpotLocalPitch = Quaternion.Euler(85f, 0f, 0f);
         private static readonly Color WarmTungsten = new Color(1.0f, 0.85f, 0.56f);
         private const float BaseSpotIntensity = 65f;
+        private const float StaggerWindowGameSeconds = 180f; // random 0..3 in-game minutes at dusk & dawn
 
         private Transform _root;
         private RoadNet _net;
         private readonly List<PoleInstance> _poles = new List<PoleInstance>();
         private readonly List<Light> _spotPool = new List<Light>();
+        private readonly MaterialPropertyBlock _mpb = new MaterialPropertyBlock();
 
         private IDisposable _clockHandle;
         private bool _subscribedClock;
+        private bool _clockInitialized;
         private bool _driverDark;
-        private float _level;          // 0..1 smooth dusk/dawn warm-up
-        private float _appliedLevel = -1f;
+        private bool _isDark;
+        private bool _lastAlwaysOn;
         private float _appliedBrightness = -1f;
 
         private int _lastPathCount = -1;
@@ -47,7 +59,6 @@ namespace Streetlights
         private float _nextCheck;
         private float _nextPoolUpdate;
         private float _nextNightPoll;
-        private bool _isDark;
 
         private static Settings S => Settings.Current;
 
@@ -60,6 +71,7 @@ namespace Streetlights
             else
                 go.transform.position = WorldTransformer.GameToWorld(Vector3.zero);
             _root = go.transform;
+            _lastAlwaysOn = S.AlwaysOn;
         }
 
         private void OnDestroy()
@@ -149,7 +161,7 @@ namespace Streetlights
             {
                 _appliedLayoutVersion = Settings.Version;
                 RebuildPoles();
-                _appliedLevel = -1f;
+                _appliedBrightness = -1f;
                 _nextPoolUpdate = 0f;
             }
 
@@ -162,31 +174,90 @@ namespace Streetlights
             if (drv == null)
                 return;
             _subscribedClock = true;
-            // Same light-level thresholds as Railroader's native NightLightController (0.7 on / 0.8 off)
+            _clockInitialized = false;
+            // Same light-level thresholds as Railroader's native NightLightController (0.7 on / 0.8 off).
+            // ScheduleByLightLevel invokes the callback immediately on subscribe; snap poles on that
+            // first callback, and stagger randomly over 3 in-game minutes on every real dusk/dawn transition.
             _clockHandle = drv.ScheduleByLightLevel(0.70f, 0.80f, 0.0005f, on =>
             {
+                bool prev = _isDark;
                 _driverDark = on;
-                RefreshDarkState();
+                _isDark = on;
+                if (!_clockInitialized)
+                {
+                    _clockInitialized = true;
+                    SnapAllPoles(_isDark || S.AlwaysOn);
+                }
+                else if (on != prev && !S.AlwaysOn)
+                {
+                    ScheduleStaggeredTransition(on);
+                }
             });
-            RefreshDarkState();
-            _level = (_isDark || S.AlwaysOn) ? 1f : 0f;
+            if (!_clockInitialized)
+            {
+                _clockInitialized = true;
+                RefreshFallbackDarkState(snapImmediate: true);
+            }
         }
 
-        private void RefreshDarkState()
+        private void RefreshFallbackDarkState(bool snapImmediate)
         {
-            if (_subscribedClock)
-            {
-                _isDark = _driverDark;
-                return;
-            }
+            bool clockNight = false;
             try
             {
                 float hour = TimeWeather.Now.Hours;
-                _isDark = hour >= 19.25f || hour < 5.75f;
+                clockNight = hour >= 19.25f || hour < 5.75f;
             }
             catch
             {
-                _isDark = false;
+                clockNight = false;
+            }
+
+            bool prev = _isDark;
+            _isDark = clockNight;
+            if (snapImmediate)
+                SnapAllPoles(_isDark || S.AlwaysOn);
+            else if (clockNight != prev && !S.AlwaysOn)
+                ScheduleStaggeredTransition(clockNight);
+        }
+
+        private static double GetGameSeconds()
+        {
+            try
+            {
+                return TimeWeather.Now.TotalSeconds;
+            }
+            catch
+            {
+                return Time.realtimeSinceStartup;
+            }
+        }
+
+        private void SnapAllPoles(bool on)
+        {
+            float lvl = on ? 1f : 0f;
+            for (int i = 0; i < _poles.Count; i++)
+            {
+                PoleInstance p = _poles[i];
+                p.IsOn = on;
+                p.HasPending = false;
+                p.Level = lvl;
+                p.AppliedLevel = -1f;
+            }
+            _nextPoolUpdate = 0f;
+        }
+
+        // Assigns each pole a fresh random delay within 0..3 in-game minutes so lights click on
+        // and off naturally across each town instead of all at once.
+        private void ScheduleStaggeredTransition(bool targetOn)
+        {
+            double nowSec = GetGameSeconds();
+            for (int i = 0; i < _poles.Count; i++)
+            {
+                PoleInstance p = _poles[i];
+                p.HasPending = true;
+                p.PendingState = targetOn;
+                p.SwitchAtGameSec = nowSec + UnityEngine.Random.Range(0f, StaggerWindowGameSeconds);
             }
         }
 
@@ -200,6 +271,8 @@ namespace Streetlights
                 S.StreetCorners, S.RailroadCrossings, out int crossingCount, out int cornerCount);
 
             Terrain[] terrains = Terrain.activeTerrains;
+            bool startOn = _isDark || S.AlwaysOn;
+            float startLevel = startOn ? 1f : 0f;
 
             for (int i = 0; i < placements.Count; i++)
             {
@@ -220,6 +293,7 @@ namespace Streetlights
                 go.AddComponent<MeshFilter>().sharedMesh = LampModels.PoleMesh.Mesh;
                 var mr = go.AddComponent<MeshRenderer>();
                 mr.sharedMaterials = LampModels.SharedMaterials;
+                LampModels.ApplyPoleEmission(mr, _mpb, startLevel, S.Brightness);
 
                 Vector3 spotGamePos = grounded + rot * SpotLocalOffset;
                 Quaternion spotRot = rot * SpotLocalPitch;
@@ -227,10 +301,14 @@ namespace Streetlights
                 _poles.Add(new PoleInstance
                 {
                     Go = go,
+                    Renderer = mr,
                     GamePos = grounded,
                     SpotGamePos = spotGamePos,
                     SpotRot = spotRot,
-                    Kind = p.Kind
+                    Kind = p.Kind,
+                    IsOn = startOn,
+                    Level = startLevel,
+                    AppliedLevel = startLevel
                 });
             }
 
@@ -292,34 +370,72 @@ namespace Streetlights
             if (!_subscribedClock && now >= _nextNightPoll)
             {
                 _nextNightPoll = now + 1f;
-                RefreshDarkState();
+                RefreshFallbackDarkState(snapImmediate: false);
             }
 
-            float target = (_isDark || S.AlwaysOn) ? 1f : 0f;
-            if (Mathf.Abs(_level - target) > 0.001f)
-                _level = Mathf.MoveTowards(_level, target, dt * 0.9f);
-
-            bool visualChanged = _appliedVisualVersion != Settings.VisualVersion;
-            if (visualChanged)
-                _appliedVisualVersion = Settings.VisualVersion;
-
-            if (visualChanged || Mathf.Abs(_level - _appliedLevel) > 0.005f || Mathf.Abs(S.Brightness - _appliedBrightness) > 0.005f)
+            if (S.AlwaysOn != _lastAlwaysOn)
             {
-                _appliedLevel = _level;
+                _lastAlwaysOn = S.AlwaysOn;
+                SnapAllPoles(_isDark || S.AlwaysOn);
+            }
+
+            bool visualChanged = _appliedVisualVersion != Settings.VisualVersion
+                || Mathf.Abs(S.Brightness - _appliedBrightness) > 0.005f;
+            if (visualChanged)
+            {
+                _appliedVisualVersion = Settings.VisualVersion;
                 _appliedBrightness = S.Brightness;
-                LampModels.SetEmission(_level, S.Brightness);
                 _nextPoolUpdate = 0f;
             }
 
-            if (_level <= 0.01f)
+            double nowGameSec = GetGameSeconds();
+            bool anyLit = false;
+            bool anyTransitioning = false;
+
+            for (int i = 0; i < _poles.Count; i++)
+            {
+                PoleInstance p = _poles[i];
+
+                if (p.HasPending)
+                {
+                    // Flip when the pole's scheduled in-game time arrives (also guard against clock jump backwards).
+                    if (nowGameSec >= p.SwitchAtGameSec || p.SwitchAtGameSec - nowGameSec > StaggerWindowGameSeconds + 60.0)
+                    {
+                        p.IsOn = p.PendingState;
+                        p.HasPending = false;
+                    }
+                }
+
+                float target = (p.IsOn || S.AlwaysOn) ? 1f : 0f;
+                if (Mathf.Abs(p.Level - target) > 0.001f)
+                {
+                    p.Level = Mathf.MoveTowards(p.Level, target, dt * 1.4f);
+                    anyTransitioning = true;
+                }
+                else
+                {
+                    p.Level = target;
+                }
+
+                if (p.Level > 0.01f)
+                    anyLit = true;
+
+                if (visualChanged || Mathf.Abs(p.Level - p.AppliedLevel) > 0.005f)
+                {
+                    p.AppliedLevel = p.Level;
+                    LampModels.ApplyPoleEmission(p.Renderer, _mpb, p.Level, S.Brightness);
+                }
+            }
+
+            if (!anyLit)
             {
                 DisableAllPoolLights();
                 return;
             }
 
-            if (now >= _nextPoolUpdate)
+            if (anyTransitioning || now >= _nextPoolUpdate)
             {
-                _nextPoolUpdate = now + 0.15f;
+                _nextPoolUpdate = now + (anyTransitioning ? 0.05f : 0.15f);
                 UpdateSpotPool();
             }
         }
@@ -346,10 +462,12 @@ namespace Streetlights
             float maxDistSq = maxDist * maxDist;
             float fadeStart = maxDist * 0.80f;
 
-            // Gather poles within LightDistance and pick the nearest `maxLights`.
+            // Gather lit poles within LightDistance and pick the nearest `maxLights`.
             var nearby = new List<(int idx, float distSq)>(64);
             for (int i = 0; i < _poles.Count; i++)
             {
+                if (_poles[i].Level <= 0.01f)
+                    continue;
                 Vector3 d = _poles[i].GamePos - camGame;
                 float sq = d.x * d.x + d.z * d.z;
                 if (sq <= maxDistSq)
@@ -358,7 +476,7 @@ namespace Streetlights
 
             nearby.Sort((a, b) => a.distSq.CompareTo(b.distSq));
             int count = Mathf.Min(nearby.Count, maxLights);
-            float peakIntensity = BaseSpotIntensity * Mathf.Clamp(S.Brightness, 0.1f, 3.0f) * _level;
+            float peakIntensity = BaseSpotIntensity * Mathf.Clamp(S.Brightness, 0.1f, 3.0f);
             float range = Mathf.Clamp(S.LightRange, 12f, 50f);
 
             for (int i = 0; i < count; i++)
@@ -373,7 +491,7 @@ namespace Streetlights
                 lt.localRotation = pole.SpotRot;
 
                 light.range = range;
-                light.intensity = peakIntensity * fade;
+                light.intensity = peakIntensity * pole.Level * fade;
                 light.enabled = light.intensity > 0.05f;
             }
 

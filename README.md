@@ -23,5 +23,8 @@ A Railroader 0.6+ mod that lights up the towns and roads at night with period-au
 
 ## Changelog
 
+### 0.1.1 (2026-12-29)
+- Staggered dusk/dawn switching: each streetlight now switches on at dusk and off at dawn independently at a fresh random time within 3 in-game minutes instead of all switching at once.
+
 ### 0.1.0 (2026-12-28)
 - Initial release: procedural 1940s–50s gooseneck utility streetlight pole with shallow radial-wave reflector and exposed teardrop glass globe, automatic placement at every street corner and railroad grade crossing, bright warm ground spotlights with camera-distance pooling, native dusk/dawn schedule, `Ctrl+Shift+L` toggle, and **Company > Settings > Mods > Streetlights** settings page.
