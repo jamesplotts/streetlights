@@ -1,6 +1,10 @@
 # Streetlights
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 A Railroader 0.6+ mod that lights up the towns and roads at night with period-authentic 1940s–50s gooseneck wooden utility streetlights on every street corner and reaching out over every railroad grade crossing.
+
+![Gooseneck streetlights illuminating a railroad crossing and street at dusk](docs/streetlights.jpg)
 
 ## What It Does
 
